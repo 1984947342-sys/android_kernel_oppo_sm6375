@@ -1,0 +1,59 @@
+name: build-kernel
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: oppo/sm6375_u_14.0.0_a1_5g
+
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex \
+            libssl-dev libelf-dev pahole dwarves cpio python3 zstd \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: config
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make gki_defconfig
+          # 关掉会让 GCC 编译失败的 clang 特性
+          ./scripts/config --disable LTO_CLANG
+          ./scripts/config --disable CFI_CLANG
+          ./scripts/config --disable LTO
+          ./scripts/config --enable LTO_NONE
+          # 打开 BTF（这是本次唯一的核心目的）
+          ./scripts/config --enable DEBUG_INFO
+          ./scripts/config --enable DEBUG_INFO_DWARF4
+          ./scripts/config --enable DEBUG_INFO_BTF
+          ./scripts/config --enable DEBUG_INFO_BTF_MODULES
+          # 符号表全量
+          ./scripts/config --enable KALLSYMS
+          ./scripts/config --enable KALLSYMS_ALL
+          make olddefconfig
+
+      - name: build
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make -j$(nproc) Image vmlinux
+
+      - name: pack
+        run: |
+          cp vmlinux vmlinux.bin
+          ls -lh System.map vmlinux
+          tar czf kallsyms-out.tar.gz System.map
+          echo "--- BTF check ---"
+          aarch64-linux-gnu-objcopy -O binary --only-section=.BTF vmlinux btf.bin || true
+          ls -l btf.bin || echo "no BTF section"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kallsyms-out
+          path: kallsyms-out.tar.gz
+          retention-days: 7
