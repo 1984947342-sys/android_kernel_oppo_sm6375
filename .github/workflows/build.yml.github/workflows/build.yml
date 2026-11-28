@@ -1,0 +1,67 @@
+name: build-kernel
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 内核仓库 checkout 到 android/kernel
+        uses: actions/checkout@v4
+        with:
+          ref: oppo/sm6375_u_14.0.0_a1_5g
+          path: android/kernel
+
+      - name: 取伴生仓库放进 vendor/
+        run: |
+          git clone --depth 1 -b oppo/sm6375_u_14.0.0_a1_5g \
+            https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_sm6375.git \
+            /tmp/vendor_repo
+          cp -r /tmp/vendor_repo/vendor ./vendor
+          echo "=== 软链接检查 ==="
+          ls -l android/kernel/kernel/sched_assist
+          test -d android/kernel/kernel/sched_assist && echo "SCHED_ASSIST_OK" || echo "SCHED_ASSIST_BROKEN"
+          echo "=== 其他断链 ==="
+          find android/kernel -xtype l -maxdepth 4 2>/dev/null | head -30
+
+      - name: 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev \
+            libelf-dev dwarves cpio python3 zstd \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: 配置并编译
+        working-directory: android/kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make gki_defconfig
+          ./scripts/config --disable LTO_CLANG
+          ./scripts/config --disable CFI_CLANG
+          ./scripts/config --disable LTO
+          ./scripts/config --enable  LTO_NONE
+          ./scripts/config --enable  DEBUG_INFO
+          ./scripts/config --enable  DEBUG_INFO_DWARF4
+          ./scripts/config --enable  DEBUG_INFO_BTF
+          ./scripts/config --enable  KALLSYMS
+          ./scripts/config --enable  KALLSYMS_ALL
+          make olddefconfig
+          make -j$(nproc) Image vmlinux
+
+      - name: 打包产物
+        working-directory: android/kernel
+        run: |
+          tar czf "$GITHUB_WORKSPACE/out.tar.gz" System.map
+          aarch64-linux-gnu-objcopy -O binary --only-section=.BTF vmlinux "$GITHUB_WORKSPACE/vmlinux.btf" \
+            && echo "BTF_OK" || echo "BTF_MISSING"
+          cp vmlinux "$GITHUB_WORKSPACE/vmlinux" || true
+          ls -lh "$GITHUB_WORKSPACE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-out
+          path: |
+            out.tar.gz
+            vmlinux.btf
+          retention-days: 7
