@@ -1,0 +1,107 @@
+name: build-kernel
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: checkout-kernel
+        uses: actions/checkout@v4
+        with:
+          ref: oppo/sm6375_u_14.0.0_a1_5g
+          path: android/kernel
+
+      - name: vendor-and-symlink-check
+        run: |
+          git clone --depth 1 -b oppo/sm6375_u_14.0.0_a1_5g https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_sm6375.git /tmp/v
+          cp -r /tmp/v/vendor ./vendor
+          test -d android/kernel/kernel/sched_assist && echo "SCHED_ASSIST_OK" || { echo "SCHED_ASSIST_BROKEN"; exit 1; }
+          test -d android/kernel/kernel/special_opt && echo "SPECIAL_OPT_OK" || echo "SPECIAL_OPT_MISSING"
+
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev dwarves cpio python3 zstd gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: neutralise-werror-treewide
+        working-directory: android/kernel
+        run: |
+          cp scripts/gcc-wrapper.py scripts/gcc-wrapper.py.bak
+          printf '%s\n' '#!/usr/bin/env python3' 'import os, sys' 'os.execvp(sys.argv[1], sys.argv[1:])' > scripts/gcc-wrapper.py
+          chmod +x scripts/gcc-wrapper.py
+          echo "--- wrapper now: ---"
+          cat scripts/gcc-wrapper.py
+          echo "--- before sweep ---"
+          grep -rl -- '-Werror' --include=Makefile --include=Kbuild . | head -40
+          find . -name Makefile -exec sed -i 's/-Werror=[A-Za-z0-9_-]*//g' {} +
+          find . -name Makefile -exec sed -i 's/-Werror//g' {} +
+          find . -name Kbuild -exec sed -i 's/-Werror=[A-Za-z0-9_-]*//g' {} +
+          find . -name Kbuild -exec sed -i 's/-Werror//g' {} +
+          echo "--- after sweep (should be empty) ---"
+          grep -rn -- '-Werror' --include=Makefile --include=Kbuild . | head -20 || echo "NO_WERROR_LEFT"
+          sed -i 's/static void __exit oplus_security_keventupload_exit()/static void __exit oplus_security_keventupload_exit(void)/' arch/arm64/kernel/secureguard/keventupload/oplus_kevent_upload.c
+          sed -i 's/static void __exit boot_state_exit()/static void __exit boot_state_exit(void)/' arch/arm64/kernel/secureguard/rootguard/oplus_guard_general.c
+
+      - name: config
+        working-directory: android/kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          cp device_config .config
+          ./scripts/config --disable LTO_CLANG
+          ./scripts/config --disable CFI_CLANG
+          ./scripts/config --disable LTO
+          ./scripts/config --enable LTO_NONE
+          ./scripts/config --disable LOCALVERSION_AUTO
+          ./scripts/config --enable DEBUG_INFO
+          ./scripts/config --enable DEBUG_INFO_DWARF4
+          ./scripts/config --enable DEBUG_INFO_BTF
+          make olddefconfig
+          grep -E 'CONFIG_OPLUS_FEATURE_SCHED_ASSIST|CONFIG_OPLUS_FEATURE_UIFRIST_HEAVYLOAD|CONFIG_DEBUG_INFO_BTF|CONFIG_KALLSYMS_ALL' .config || true
+
+      - name: build
+        working-directory: android/kernel
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          INCFLAGS=""
+          for d in $(find drivers sound net kernel mm arch -type d -name inc 2>/dev/null); do
+            INCFLAGS="$INCFLAGS -I$PWD/${d%/inc}"
+          done
+          echo "INCFLAGS=$INCFLAGS"
+          export KCFLAGS="-Wno-error -Wno-implicit-fallthrough -Wno-strict-prototypes -Wno-memset-elt-size -Wno-format -Wno-format-extra-args -I$PWD/kernel/locking -I$PWD/kernel/sched $INCFLAGS"
+          make -k -j$(nproc) Image vmlinux > build.log 2>&1 || echo "MAKE_FAILED"
+          echo "=== error lines ==="
+          grep -nE 'error:|fatal error|Error [0-9]|forbidden warning' build.log | head -60 || true
+          echo "=== tail ==="
+          tail -120 build.log
+
+      - name: extract-offsets
+        if: always()
+        working-directory: android/kernel
+        run: |
+          {
+            echo "=== release ==="
+            make -s kernelrelease ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- || true
+            if [ -f vmlinux ]; then
+              for s in task_struct cred user_struct user_namespace signal_struct; do
+                echo "=== $s ==="
+                pahole -C $s vmlinux || echo "pahole_failed_$s"
+              done
+            else
+              echo "VMLINUX_MISSING"
+            fi
+          } > "$GITHUB_WORKSPACE/offsets.txt" 2>&1
+          cp build.log "$GITHUB_WORKSPACE/build.log" 2>/dev/null || true
+          tar czf "$GITHUB_WORKSPACE/out.tar.gz" System.map .config 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-out
+          path: |
+            offsets.txt
+            out.tar.gz
+            build.log
+          retention-days: 7
